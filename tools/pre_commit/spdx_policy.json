@@ -2,6 +2,13 @@
   "license": "Apache-2.0",
   "copyright": "Copyright contributors to the vLLM-GR project",
   "verbatim_copies": {
+    "rust/patches/engine-core-client/src/tests/python_compat.py": {
+      "license": "Apache-2.0",
+      "copyrights": [
+        "Copyright contributors to the vLLM project"
+      ],
+      "source": "https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/rust/src/engine-core-client/src/tests/python_compat.py"
+    },
     "tools/pre_commit/check_boolean_context_manager.py": {
       "license": "Apache-2.0",
       "copyrights": [
