@@ -60,10 +60,10 @@ tree lines marked with an asterisk refer to the same package.
 ## Shared request batching
 
 [gr-batcher](src/gr-batcher/src/lib.rs) is independent of the transport and
-engine client. Clone the admission handle across RPC handlers. A single task
-must keep polling `BatchReceiver::next_batch` to drive flushing and expiry,
-even when all replicas are busy. Each call returns a fixed batch and its
-completion handle. Replica scheduling is a separate consumer.
+engine client. Clone the admission handle across RPC handlers. Start one
+`BatchReceiver::run` task with all replica adapters. This task drives the
+request queue, the ready queue and both timers even when all clients are busy.
+Use `next_batch` only when driving the request queue separately.
 
 - `generate` accepts one tokenized request and returns a ticket. The caller
   supplies a normalized compatibility key covering the model, Beam settings
@@ -79,6 +79,32 @@ completion handle. Replica scheduling is a separate consumer.
   member positions and capacity until completion. Watch `Completion::cancelled`
   to detect when all members have left. Finish with one result per internal
   request ID or one batch error. Dropping the handle fails remaining callers.
+
+### Dispatch and recovery
+
+The [scheduler](src/gr-batcher/src/scheduler.rs) takes a complete batch and
+one idle client. `Lifo` selects the most recently queued batch. Each client
+owns at most one running batch. [BatchExpiry](src/gr-batcher/src/ready.rs)
+starts at ready queue entry. The driver removes expired batches on a timer
+and before dispatch. Queue capacity counts individual requests across both
+queues and running batches.
+
+```rust
+let (batcher, receiver) = GrBatcher::new(limits, ThresholdTrigger::default())?;
+let driver = tokio::spawn(receiver.run(engines, Lifo, BatchExpiry(ready_ttl), execution_timeout));
+// Share batcher with request handlers. Stop admission before draining.
+batcher.close();
+driver.await??;
+```
+
+An adapter must map each batch UUID to the corresponding engine request ID.
+Return `EngineTimeout` if an execution error leaves the engine state unknown.
+After timeout or cancellation of every caller, the driver waits up to one
+more execution timeout for a definitive terminal reply or confirmed abort.
+A local stream closure alone cannot confirm that the engine is idle.
+Unconfirmed replicas stay out of rotation for the rest of the run. The driver
+never retries a batch. If no replica remains, it closes admission and fails
+pending requests with `NoEngines`.
 
 ## GR Beam client smoke test
 

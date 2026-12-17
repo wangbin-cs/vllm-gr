@@ -4,6 +4,10 @@
 //! A single admission queue shared by every replica. The consumer drives
 //! grouping independently of engine availability.
 mod queue;
+mod ready;
+mod scheduler;
+pub use ready::{BatchExpiry, CleanupPolicy, ReadyBatch};
+pub use scheduler::{BatchScheduler, Dispatch, Lifo};
 mod trigger;
 
 use std::collections::HashMap;
@@ -47,6 +51,10 @@ pub enum Error {
     InvalidResults,
     #[error("batch dropped before completion")]
     Dropped,
+    #[error("engine execution timed out with unknown idle state")]
+    EngineTimeout,
+    #[error("no usable engine remains")]
+    NoEngines,
     #[error("engine failure: {0}")]
     Engine(String),
 }
@@ -84,7 +92,11 @@ pub type Results<R> = Result<Vec<(RequestId, R)>, Error>;
 
 #[async_trait::async_trait]
 pub trait GrEngine<K, R>: Send + Sync {
+    /// Resolve only after the replica is idle. Use EngineTimeout for an
+    /// ambiguous transport failure. Never retry a submission automatically.
     async fn execute_batch(&self, batch: Batch<K>) -> Results<R>;
+    /// Idempotent, scoped to this batch ID. Ok confirms the replica is idle.
+    /// A local cancellation acknowledgement alone is insufficient.
     async fn abort_batch(&self, id: Uuid) -> Result<(), Error>;
 }
 
@@ -106,6 +118,7 @@ struct State<K, R> {
     slots: HashMap<RequestId, Slot<K, R>>,
     callers: HashMap<String, RequestId>,
     fixed: HashMap<Uuid, LiveBatch>,
+    fixed_cancelled: bool,
     reserved: usize,
     next_id: u64,
     closed: bool,
@@ -136,6 +149,7 @@ impl<K: Eq + Hash + Clone, R> State<K, R> {
                 let live = self.fixed.get_mut(&batch).unwrap();
                 live.remaining -= 1;
                 if live.remaining == 0 {
+                    self.fixed_cancelled = true;
                     live.cancelled.cancel();
                 }
             }
@@ -174,6 +188,7 @@ impl<K: Clone + Eq + Hash, R> GrBatcher<K, R> {
                 slots: HashMap::new(),
                 callers: HashMap::new(),
                 fixed: HashMap::new(),
+                fixed_cancelled: false,
                 reserved: 0,
                 next_id: 0,
                 closed: false,
@@ -348,67 +363,88 @@ impl<K: Clone + Eq + Hash, R> Drop for Completion<K, R> {
 }
 
 impl<K: Clone + Eq + Hash, R> BatchReceiver<K, R> {
-    /// Keep polling even while all engines are busy. No lock is held across await.
-    pub async fn next_batch(&mut self) -> Option<(Batch<K>, Completion<K, R>)> {
+    // Both the standalone receiver and the scheduler use this transition.
+    // The scheduler must also wake for cancellations that produce no batch.
+    fn poll_batch(&self) -> (Next<K, R>, bool) {
         let inner = &self.0;
         loop {
-            let deadline = {
-                let mut state = inner.state.lock();
-                match state.queue.poll(
-                    &inner.limits,
-                    inner.trigger.as_ref(),
-                    Instant::now(),
-                    state.closed,
-                ) {
-                    Action::Abort(id, reason) => {
-                        state.abort(id, reason);
-                        continue;
-                    }
-                    Action::Wait(None) if state.closed => return None,
-                    Action::Wait(deadline) => deadline,
-                    Action::Batch(key, ids) => {
-                        let batch = Uuid::new_v4();
-                        let cancelled = CancellationToken::new();
-                        state.fixed.insert(
+            let mut state = inner.state.lock();
+            let next = match state.queue.poll(
+                &inner.limits,
+                inner.trigger.as_ref(),
+                Instant::now(),
+                state.closed,
+            ) {
+                Action::Abort(id, reason) => {
+                    state.abort(id, reason);
+                    continue;
+                }
+                Action::Wait(None) if state.closed => Next::Closed,
+                Action::Wait(deadline) => Next::Wait(deadline),
+                Action::Batch(key, ids) => {
+                    let batch = Uuid::new_v4();
+                    let cancelled = CancellationToken::new();
+                    state.fixed.insert(
+                        batch,
+                        LiveBatch {
+                            remaining: ids.len(),
+                            cancelled: cancelled.clone(),
+                        },
+                    );
+                    let members = ids
+                        .iter()
+                        .map(|&id| {
+                            state.slots.get_mut(&id).unwrap().place = Place::Fixed(batch);
+                            state.queue.remove(&key, id)
+                        })
+                        .collect();
+                    Next::Batch(
+                        Batch {
+                            id: batch,
+                            key,
+                            members,
+                        },
+                        Completion {
+                            inner: inner.clone(),
                             batch,
-                            LiveBatch {
-                                remaining: ids.len(),
-                                cancelled: cancelled.clone(),
-                            },
-                        );
-                        let members = ids
-                            .iter()
-                            .map(|&id| {
-                                state.slots.get_mut(&id).unwrap().place = Place::Fixed(batch);
-                                state.queue.remove(&key, id)
-                            })
-                            .collect();
-                        return Some((
-                            Batch {
-                                id: batch,
-                                key,
-                                members,
-                            },
-                            Completion {
-                                inner: inner.clone(),
-                                batch,
-                                ids,
-                                cancelled,
-                            },
-                        ));
-                    }
+                            ids,
+                            cancelled,
+                        },
+                    )
                 }
             };
-            match deadline {
-                None => inner.changed.notified().await,
-                Some(at) => tokio::select! {
-                    _=inner.changed.notified()=>{},
-                    _=sleep_until(at)=>{},
+            return (next, std::mem::take(&mut state.fixed_cancelled));
+        }
+    }
+
+    /// Keep polling even while all engines are busy. No lock is held across await.
+    pub async fn next_batch(&mut self) -> Option<(Batch<K>, Completion<K, R>)> {
+        loop {
+            match self.poll_batch().0 {
+                Next::Batch(batch, done) => return Some((batch, done)),
+                Next::Closed => return None,
+                Next::Wait(deadline) => tokio::select! {
+                    _=self.0.changed.notified()=>{},
+                    _=wait_until(deadline)=>{},
                 },
             }
         }
     }
 }
+
+enum Next<K: Clone + Eq + Hash, R> {
+    Batch(Batch<K>, Completion<K, R>),
+    Wait(Option<Instant>),
+    Closed,
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(t) => sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl<K: Clone + Eq + Hash, R> Drop for BatchReceiver<K, R> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock();
