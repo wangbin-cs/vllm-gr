@@ -55,3 +55,52 @@ tree lines marked with an asterisk refer to the same package.
    review the resulting lockfile diff and commit it.
 4. Repeat the build, dependency and test checks above. Keep the upstream
    refresh separate from GR behavior changes.
+
+## GR Beam client smoke test
+
+`EngineCoreClient::submit_gr_batch` sends one fixed-length Beam batch to one
+independent GR core. The caller supplies token IDs validated against the model
+vocabulary and resolved beam widths. Use `handle.wait().await` for ordered
+binary results or `client.abort(&[handle.batch_id().to_owned()]).await` to
+cancel the whole batch. A new submission gets a fresh internal ID.
+
+The [example](patches/engine-core-client/examples/external_engine_gr.rs)
+expects a CUDA GR model with a 4100-token context, two or four little-endian
+int64 prompt files (up to 4097 tokens each), and the following smoke config.
+
+```yaml
+attention-config:
+  backend: CUSTOM
+gr:
+  constraint_mode: none
+  beam_width: [256, 512, 1024]
+  candidate_width: [256, 128, 64]
+  max_decode_steps: 3
+  result_width: 1000
+  worker_decision: true
+  beam_batch_sizes: [2, 4]
+  beam_graph_enabled: true
+  prefill_graph_enabled: false
+  prefix_policy: "off"
+```
+
+Build the example first. Launch the headless core and run the Rust executable
+in another terminal using the same handshake port.
+
+```bash
+cargo build --locked -p vllm-engine-core-client --example external_engine_gr
+python -m vllm_gr.entrypoints.cli.main serve "$MODEL" --gr --config "$CONFIG" \
+  --headless --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 27945 \
+  --max-model-len 4100 --max-num-seqs 4 --max-num-batched-tokens 16388 \
+  --max-logprobs 1024 --async-scheduling --no-enable-chunked-prefill \
+  --no-enable-prefix-caching
+```
+
+```bash
+target/debug/examples/external_engine_gr --handshake-address tcp://127.0.0.1:27945 \
+  --output-dir results prompt0.i64 prompt1.i64
+```
+
+The example checks cancellation and resubmission of the first pair, then
+writes one int32 token file and one float32 score file per input. Stop the
+headless core separately after the client exits.

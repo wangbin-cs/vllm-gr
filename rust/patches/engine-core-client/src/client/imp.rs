@@ -406,7 +406,7 @@ impl ClientInner {
             .await
     }
 
-    async fn send_encoded_to_engine(
+    pub(super) async fn send_encoded_to_engine(
         &self,
         engine_id: &EngineId,
         request_type: EngineCoreRequestType,

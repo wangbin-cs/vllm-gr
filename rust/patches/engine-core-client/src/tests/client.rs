@@ -3962,6 +3962,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         stop_reason: None,
                         events: None,
                         kv_transfer_params: None,
+                        gr_batch_result: None,
                         ec_transfer_params: None,
                         trace_headers: None,
                         prefill_stats: None,
@@ -4557,5 +4558,146 @@ async fn bootstrapped_external_coordinator_updates_wave_ignores_counts_and_sends
     let final_output = timeout(Duration::from_secs(1), stream.next()).await.unwrap();
     assert!(final_output.is_some());
 
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gr_batch_abort_and_retry_isolate_late_results() {
+    use crate::gr::{GrBeamParams, GrPrompt};
+
+    async fn receive_pair(dealer: &mut DealerSocket) -> String {
+        let frames = recv_engine_message(dealer).await;
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0].as_ref(), &[0x0a]);
+        let batch: Value = rmp_serde::from_slice(&frames[1]).unwrap();
+        assert_eq!(batch[0], Value::from(2));
+        let id = batch[1].as_str().unwrap();
+        assert_eq!(batch[2].as_array().unwrap().len(), 2);
+        for i in 0..2 {
+            let item = &batch[2][i];
+            let request = &item[1];
+            assert_eq!(item[0].as_u64(), Some(i as u64));
+            assert_eq!(
+                request[0],
+                Value::from(if i == 0 {
+                    id.to_owned()
+                } else {
+                    format!("{id}-{i}")
+                })
+            );
+            assert_eq!(request[1][2].as_u64(), Some(i as u64 + 1));
+            assert_eq!(request[3]["ignore_eos"], Value::from(true));
+            assert_eq!(request[11], Value::from(7));
+            assert_eq!(request[16], Value::from(format!("external-{i}")));
+            assert_eq!(frames[i + 2].as_ref(), &(42 + i as i64).to_ne_bytes());
+        }
+        id.to_owned()
+    }
+
+    let ipc = IpcNamespace::new().unwrap();
+    let address = ipc.handshake_endpoint();
+    let (shutdown, task) =
+        spawn_mock_engine_task(address.clone(), b"engine-0".to_vec(), |dealer, push| {
+            Box::pin(async move {
+                let first = receive_pair(dealer).await;
+                let abort = recv_engine_message(dealer).await;
+                assert_eq!(abort[0].as_ref(), &[1]);
+                assert_eq!(
+                    rmp_serde::from_slice::<Vec<String>>(&abort[1]).unwrap(),
+                    std::slice::from_ref(&first)
+                );
+                let second = receive_pair(dealer).await;
+                assert_ne!(first, second);
+                // A stale terminal without a payload must not fail the new caller.
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output(
+                            &first,
+                            vec![],
+                            Some(EngineCoreFinishReason::Length),
+                        )],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+                let items = (0..2)
+                    .map(|i| {
+                        let columns = Value::Map(vec![
+                            ("type".into(), "complete_beams_v1".into()),
+                            ("count".into(), 1.into()),
+                            ("steps".into(), 1.into()),
+                            ("token_ids".into(), Value::Binary(vec![i, 0, 0, 0])),
+                            (
+                                "cumulative_logprobs".into(),
+                                Value::Binary((-1.0_f32).to_le_bytes().to_vec()),
+                            ),
+                        ]);
+                        (
+                            i,
+                            if i == 0 {
+                                second.clone()
+                            } else {
+                                format!("{second}-{i}")
+                            },
+                            columns,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let result = (2, &second, (items,), Value::Nil);
+                let kv = BTreeMap::from([("gr_batch_result", result)]);
+                let nil = Value::Nil;
+                let output = (
+                    &second,
+                    Vec::<u32>::new(),
+                    &nil,
+                    &nil,
+                    &nil,
+                    1,
+                    &nil,
+                    &nil,
+                    kv,
+                );
+                send_output_frames(
+                    push,
+                    vec![rmp_serde::to_vec(&(0, vec![output])).unwrap().into()],
+                )
+                .await;
+            })
+        });
+    let client = connect_client_with_ipc(
+        handshake_test_config(address, 1, "gr", Duration::from_secs(5), 7, None),
+        &ipc,
+    )
+    .await;
+    let params = GrBeamParams {
+        beam_width: 2,
+        result_width: 1,
+        max_tokens: 1,
+        length_penalty: 0.,
+        dynamic_beam_widths: None,
+        candidate_width: None,
+        per_parent_beam_widths: None,
+    };
+    let prompts = (0..2)
+        .map(|i| GrPrompt {
+            request_id: format!("external-{i}"),
+            token_ids: vec![42 + i],
+            trie_id: 0,
+        })
+        .collect::<Vec<_>>();
+    let first = client.submit_gr_batch(prompts.clone(), params.clone()).await.unwrap();
+    client.abort(&[first.batch_id().to_owned()]).await.unwrap();
+    assert!(matches!(first.wait().await, Err(Error::GrAborted { .. })));
+    let second = client.submit_gr_batch(prompts, params).await.unwrap();
+    let result = timeout(Duration::from_secs(5), second.wait()).await.unwrap().unwrap();
+    assert_eq!(result.len(), 2);
+    for (i, row) in result.iter().enumerate() {
+        assert_eq!(row.request_id, format!("external-{i}"));
+        assert_eq!(row.token_ids, (i as i32).to_le_bytes());
+    }
+    let _ = shutdown.send(());
+    task.await.unwrap();
     client.shutdown().await.unwrap();
 }
