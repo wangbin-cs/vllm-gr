@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "src/gr-batcher",
     "patches/cmd",
     "patches/engine-core-client",
     "patches/server",

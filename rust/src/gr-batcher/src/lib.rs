@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+//! A single admission queue shared by every replica. The consumer drives
+//! grouping independently of engine availability.
+mod queue;
+mod trigger;
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tokio::sync::{Notify, oneshot};
+use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use queue::{Action, Entry, RequestQueue};
+pub use trigger::{Candidate, Decision, Group, Limits, ThresholdTrigger, Trigger};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("invalid batcher limits or thresholds")]
+    InvalidConfig,
+    #[error("empty request ID, empty prompt or token outside vocabulary")]
+    InvalidRequest,
+    #[error("prompt exceeds hard limits")]
+    Oversized,
+    #[error("positive cost estimate required")]
+    MissingCost,
+    #[error("duplicate active caller ID")]
+    Duplicate,
+    #[error("no free request slots")]
+    Full,
+    #[error("batcher closed")]
+    Closed,
+    #[error("request cancelled")]
+    Cancelled,
+    #[error("request expired")]
+    Expired,
+    #[error("no supported batch size fits")]
+    NoLegalBatch,
+    #[error("trigger returned an invalid decision")]
+    InvalidDecision,
+    #[error("engine returned missing, duplicate or foreign request IDs")]
+    InvalidResults,
+    #[error("batch dropped before completion")]
+    Dropped,
+    #[error("engine failure: {0}")]
+    Engine(String),
+}
+
+/// The server normalizes all shared model, Beam and output options into K.
+/// Member-specific token IDs and trie IDs do not participate in grouping.
+#[derive(Debug)]
+pub struct Request<K> {
+    pub caller_id: String,
+    pub key: K,
+    pub tokens: Vec<i64>,
+    pub trie_id: u32,
+    pub cost: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestId(pub u64);
+
+#[derive(Debug)]
+pub struct Member {
+    pub id: RequestId,
+    pub tokens: Vec<i64>,
+    pub trie_id: u32,
+}
+
+/// Position in members is the wire item index. Preserve it even if one caller cancels.
+#[derive(Debug)]
+pub struct Batch<K> {
+    pub id: Uuid,
+    pub key: K,
+    pub members: Vec<Member>,
+}
+
+pub type Results<R> = Result<Vec<(RequestId, R)>, Error>;
+
+#[async_trait::async_trait]
+pub trait GrEngine<K, R>: Send + Sync {
+    async fn execute_batch(&self, batch: Batch<K>) -> Results<R>;
+    async fn abort_batch(&self, id: Uuid) -> Result<(), Error>;
+}
+
+enum Place<K> {
+    Queued(K),
+    Fixed(Uuid),
+}
+struct Slot<K, R> {
+    caller: String,
+    place: Place<K>,
+    tx: oneshot::Sender<Result<R, Error>>,
+}
+struct LiveBatch {
+    remaining: usize,
+    cancelled: CancellationToken,
+}
+struct State<K, R> {
+    queue: RequestQueue<K>,
+    slots: HashMap<RequestId, Slot<K, R>>,
+    callers: HashMap<String, RequestId>,
+    fixed: HashMap<Uuid, LiveBatch>,
+    reserved: usize,
+    next_id: u64,
+    closed: bool,
+}
+struct Inner<K, R> {
+    limits: Limits,
+    trigger: Box<dyn Trigger>,
+    state: Mutex<State<K, R>>,
+    changed: Notify,
+}
+
+impl<K: Eq + Hash + Clone, R> State<K, R> {
+    fn take(&mut self, id: RequestId) -> Option<Slot<K, R>> {
+        let slot = self.slots.remove(&id)?;
+        self.callers.remove(&slot.caller);
+        Some(slot)
+    }
+    fn abort(&mut self, id: RequestId, error: Error) -> bool {
+        let Some(slot) = self.take(id) else {
+            return false;
+        };
+        match slot.place {
+            Place::Queued(key) => {
+                self.queue.remove(&key, id);
+                self.reserved -= 1;
+            }
+            Place::Fixed(batch) => {
+                let live = self.fixed.get_mut(&batch).unwrap();
+                live.remaining -= 1;
+                if live.remaining == 0 {
+                    live.cancelled.cancel();
+                }
+            }
+        }
+        let _ = slot.tx.send(Err(error));
+        true
+    }
+}
+
+/// Clone the admission handle for each RPC handler.
+pub struct GrBatcher<K, R>(Arc<Inner<K, R>>);
+impl<K, R> Clone for GrBatcher<K, R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+/// Only one consumer owns the flush timer.
+pub struct BatchReceiver<K: Clone + Eq + Hash, R>(Arc<Inner<K, R>>);
+
+impl<K: Clone + Eq + Hash, R> GrBatcher<K, R> {
+    pub fn new(
+        limits: Limits,
+        trigger: impl Trigger + 'static,
+    ) -> Result<(Self, BatchReceiver<K, R>), Error> {
+        limits.validate()?;
+        trigger.validate(&limits)?;
+        let inner = Arc::new(Inner {
+            limits,
+            trigger: Box::new(trigger),
+            changed: Notify::new(),
+            state: Mutex::new(State {
+                queue: RequestQueue {
+                    groups: HashMap::new(),
+                },
+                slots: HashMap::new(),
+                callers: HashMap::new(),
+                fixed: HashMap::new(),
+                reserved: 0,
+                next_id: 0,
+                closed: false,
+            }),
+        });
+        Ok((Self(inner.clone()), BatchReceiver(inner)))
+    }
+
+    /// Admission is synchronous. Dropping the returned ticket cancels just this caller.
+    pub fn generate(&self, request: Request<K>) -> Result<Ticket<K, R>, Error> {
+        let limits = &self.0.limits;
+        let Request {
+            caller_id,
+            key,
+            tokens,
+            trie_id,
+            cost,
+        } = request;
+        let n = tokens.len();
+        if n > limits.max_prompt_tokens || n > limits.max_batch_tokens - (limits.batch_sizes[0] - 1)
+        {
+            return Err(Error::Oversized);
+        }
+        if caller_id.is_empty()
+            || n == 0
+            || tokens.iter().any(|&t| t < 0 || t >= i64::from(limits.vocab_size))
+        {
+            return Err(Error::InvalidRequest);
+        }
+        self.0.trigger.validate_cost(cost)?;
+        let mut state = self.0.state.lock();
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        if state.callers.contains_key(&caller_id) {
+            return Err(Error::Duplicate);
+        }
+        if state.reserved >= limits.capacity {
+            return Err(Error::Full);
+        }
+        let id = RequestId(state.next_id);
+        state.next_id = state.next_id.checked_add(1).ok_or(Error::Closed)?;
+        let (tx, rx) = oneshot::channel();
+        state.reserved += 1;
+        state.callers.insert(caller_id.clone(), id);
+        state.slots.insert(
+            id,
+            Slot {
+                caller: caller_id,
+                place: Place::Queued(key.clone()),
+                tx,
+            },
+        );
+        state.queue.groups.entry(key).or_default().push_back(Entry {
+            meta: Candidate {
+                id,
+                arrived: Instant::now(),
+                tokens: n,
+                cost,
+            },
+            member: Member {
+                id,
+                tokens,
+                trie_id,
+            },
+        });
+        drop(state);
+        self.0.changed.notify_one();
+        Ok(Ticket {
+            inner: self.0.clone(),
+            id,
+            rx,
+        })
+    }
+
+    pub fn abort(&self, caller: &str) -> bool {
+        let mut state = self.0.state.lock();
+        let Some(&id) = state.callers.get(caller) else {
+            return false;
+        };
+        state.abort(id, Error::Cancelled);
+        drop(state);
+        self.0.changed.notify_one();
+        true
+    }
+
+    pub fn outstanding(&self) -> usize {
+        self.0.state.lock().reserved
+    }
+
+    /// Stop admission and let the receiver drain all legal partial batches.
+    pub fn close(&self) {
+        self.0.state.lock().closed = true;
+        self.0.changed.notify_one();
+    }
+}
+
+pub struct Ticket<K: Clone + Eq + Hash, R> {
+    inner: Arc<Inner<K, R>>,
+    id: RequestId,
+    rx: oneshot::Receiver<Result<R, Error>>,
+}
+impl<K: Clone + Eq + Hash, R> Ticket<K, R> {
+    pub fn id(&self) -> RequestId {
+        self.id
+    }
+    pub async fn wait(mut self) -> Result<R, Error> {
+        (&mut self.rx).await.unwrap_or(Err(Error::Closed))
+    }
+}
+impl<K: Clone + Eq + Hash, R> Drop for Ticket<K, R> {
+    fn drop(&mut self) {
+        if self.inner.state.lock().abort(self.id, Error::Cancelled) {
+            self.inner.changed.notify_one();
+        }
+    }
+}
+
+/// Owns the reservation through dispatch and execution. Dropping it fails
+/// every remaining caller, including on task cancellation or engine failure.
+pub struct Completion<K: Clone + Eq + Hash, R> {
+    inner: Arc<Inner<K, R>>,
+    batch: Uuid,
+    ids: Vec<RequestId>,
+    cancelled: CancellationToken,
+}
+
+impl<K: Clone + Eq + Hash, R> Completion<K, R> {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.is_cancelled()
+    }
+    pub async fn cancelled(&self) {
+        self.cancelled.cancelled().await
+    }
+
+    pub fn finish(mut self, result: Results<R>) {
+        self.resolve(result)
+    }
+
+    fn resolve(&mut self, result: Results<R>) {
+        if self.ids.is_empty() {
+            return;
+        }
+        // Validate the complete envelope before resolving any caller.
+        let mut result = result.and_then(|rows| {
+            let n = rows.len();
+            let map: HashMap<_, _> = rows.into_iter().collect();
+            if self.ids.len() != n || self.ids.iter().any(|id| !map.contains_key(id)) {
+                Err(Error::InvalidResults)
+            } else {
+                Ok(map)
+            }
+        });
+        let mut state = self.inner.state.lock();
+        state.fixed.remove(&self.batch);
+        state.reserved -= self.ids.len();
+        for id in self.ids.drain(..) {
+            if let Some(slot) = state.take(id) {
+                let value = match &mut result {
+                    Ok(rows) => Ok(rows.remove(&id).unwrap()),
+                    Err(e) => Err(e.clone()),
+                };
+                let _ = slot.tx.send(value);
+            }
+        }
+    }
+}
+impl<K: Clone + Eq + Hash, R> Drop for Completion<K, R> {
+    fn drop(&mut self) {
+        self.resolve(Err(Error::Dropped))
+    }
+}
+
+impl<K: Clone + Eq + Hash, R> BatchReceiver<K, R> {
+    /// Keep polling even while all engines are busy. No lock is held across await.
+    pub async fn next_batch(&mut self) -> Option<(Batch<K>, Completion<K, R>)> {
+        let inner = &self.0;
+        loop {
+            let deadline = {
+                let mut state = inner.state.lock();
+                match state.queue.poll(
+                    &inner.limits,
+                    inner.trigger.as_ref(),
+                    Instant::now(),
+                    state.closed,
+                ) {
+                    Action::Abort(id, reason) => {
+                        state.abort(id, reason);
+                        continue;
+                    }
+                    Action::Wait(None) if state.closed => return None,
+                    Action::Wait(deadline) => deadline,
+                    Action::Batch(key, ids) => {
+                        let batch = Uuid::new_v4();
+                        let cancelled = CancellationToken::new();
+                        state.fixed.insert(
+                            batch,
+                            LiveBatch {
+                                remaining: ids.len(),
+                                cancelled: cancelled.clone(),
+                            },
+                        );
+                        let members = ids
+                            .iter()
+                            .map(|&id| {
+                                state.slots.get_mut(&id).unwrap().place = Place::Fixed(batch);
+                                state.queue.remove(&key, id)
+                            })
+                            .collect();
+                        return Some((
+                            Batch {
+                                id: batch,
+                                key,
+                                members,
+                            },
+                            Completion {
+                                inner: inner.clone(),
+                                batch,
+                                ids,
+                                cancelled,
+                            },
+                        ));
+                    }
+                }
+            };
+            match deadline {
+                None => inner.changed.notified().await,
+                Some(at) => tokio::select! {
+                    _=inner.changed.notified()=>{},
+                    _=sleep_until(at)=>{},
+                },
+            }
+        }
+    }
+}
+impl<K: Clone + Eq + Hash, R> Drop for BatchReceiver<K, R> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.closed = true;
+        let pending: Vec<_> = state.queue.groups.values().flatten().map(|e| e.meta.id).collect();
+        for id in pending {
+            state.abort(id, Error::Closed);
+        }
+    }
+}

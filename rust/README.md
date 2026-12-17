@@ -16,6 +16,7 @@ cargo build --locked -p vllm-cmd
 cargo run --locked -p vllm-cmd -- --help
 target/debug/vllm-rs serve --help
 cargo test --locked --workspace --lib --bins
+cargo test --locked -p gr-batcher
 ```
 
 The CLI help checks require no running Engine Core. To lower disk and linker
@@ -55,6 +56,29 @@ tree lines marked with an asterisk refer to the same package.
    review the resulting lockfile diff and commit it.
 4. Repeat the build, dependency and test checks above. Keep the upstream
    refresh separate from GR behavior changes.
+
+## Shared request batching
+
+[gr-batcher](src/gr-batcher/src/lib.rs) is independent of the transport and
+engine client. Clone the admission handle across RPC handlers. A single task
+must keep polling `BatchReceiver::next_batch` to drive flushing and expiry,
+even when all replicas are busy. Each call returns a fixed batch and its
+completion handle. Replica scheduling is a separate consumer.
+
+- `generate` accepts one tokenized request and returns a ticket. The caller
+  supplies a normalized compatibility key covering the model, Beam settings
+  and output options. Set the prompt limit after reserving decode space.
+- The [default trigger](src/gr-batcher/src/trigger.rs) groups compatible
+  requests in arrival order. It flushes at four prompts or 10 ms from the
+  oldest arrival. Optional token and cost thresholds also trigger a flush.
+  Cost requires a positive estimate per request in consistent units.
+- Only configured sizes are emitted. With sizes 1, 2 and 4, three requests
+  at the deadline produce a pair, and the third keeps its own deadline.
+  If no size fits at the deadline, the oldest request gets `NoLegalBatch`.
+- `abort` or dropping a ticket cancels one caller. A fixed batch keeps its
+  member positions and capacity until completion. Watch `Completion::cancelled`
+  to detect when all members have left. Finish with one result per internal
+  request ID or one batch error. Dropping the handle fails remaining callers.
 
 ## GR Beam client smoke test
 
