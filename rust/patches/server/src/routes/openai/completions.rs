@@ -1148,7 +1148,7 @@ mod tests {
             ),
             // A two-byte character split across two tokens: the first token streams no text.
             (
-                vec![("\u{fffd}", ""), ("\u{fffd}", "é"), ("x", "x")],
+                vec![("\u{fffd}", ""), ("\u{fffd}", "\u{e9}"), ("x", "x")],
                 vec![0, 1, 2],
             ),
         ];

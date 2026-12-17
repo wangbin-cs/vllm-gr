@@ -471,8 +471,8 @@ fn fake_chat_tokenizer() -> TestTokenizer {
         .with_regular_token("</think>", 0xF002)
         .with_regular_token("<|START_THINKING|>", 0xF003)
         .with_regular_token("<|END_THINKING|>", 0xF004)
-        .with_regular_token("◁think▷", 0xF005)
-        .with_regular_token("◁/think▷", 0xF006)
+        .with_regular_token("\u{25c1}think\u{25b7}", 0xF005)
+        .with_regular_token("\u{25c1}/think\u{25b7}", 0xF006)
 }
 
 impl FakeChatBackend {
@@ -11521,21 +11521,24 @@ fn max_log_len_counts_characters() {
             };
             log_outputs.log(
                 LoggedOutput::Response,
-                "中😀a",
+                "\u{4e2d}\u{1f600}a",
                 Some(&[1, 2, 3]),
                 Some("stop"),
             );
         }
     });
 
-    expect_test::expect![[r#"
-        DEBUG message=generated response details token_ids=[1, 2]
-        INFO message=generated response output="中😀" finish_reason="stop"
-        DEBUG message=generated response details token_ids=[]
-        INFO message=generated response output="" finish_reason="stop"
-        DEBUG message=generated response details token_ids=[1, 2, 3]
-        INFO message=generated response output="中😀a" finish_reason="stop""#]]
-    .assert_eq(&capture.lines());
+    assert_eq!(
+        capture.lines(),
+        concat!(
+            "DEBUG message=generated response details token_ids=[1, 2]\n",
+            "INFO message=generated response output=\"\u{4e2d}\u{1f600}\" finish_reason=\"stop\"\n",
+            "DEBUG message=generated response details token_ids=[]\n",
+            "INFO message=generated response output=\"\" finish_reason=\"stop\"\n",
+            "DEBUG message=generated response details token_ids=[1, 2, 3]\n",
+            "INFO message=generated response output=\"\u{4e2d}\u{1f600}a\" finish_reason=\"stop\"",
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11594,7 +11597,8 @@ async fn test_app_with_parallel_samples(
 
     let client = EngineCoreClient::connect(
         EngineCoreClientConfig::new_single(handshake_address)
-            .with_model_name("test-model")
+            // Isolate the histogram deltas from other mock engines in this test binary.
+            .with_model_name("parallel-samples-metrics")
             .with_local_input_output_addresses(
                 Some(ipc.input_endpoint()),
                 Some(ipc.output_endpoint()),
@@ -11700,7 +11704,7 @@ async fn chat_completions_n_returns_one_choice_per_seeded_sample() {
             &metrics_before,
             &metrics_after,
             metric,
-            Some("model_name=\"test-model\""),
+            Some("model_name=\"parallel-samples-metrics\""),
         )
     };
     assert_eq!(delta("vllm:request_params_n_count"), 1.0);

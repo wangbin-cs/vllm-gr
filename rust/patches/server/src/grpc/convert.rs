@@ -477,7 +477,7 @@ fn positions_to_proto(
 }
 
 // ========================================================================================
-// KV transfer params conversion (serde_json::Value ↔ prost_types::Struct)
+// KV transfer params conversion (serde_json::Value <-> prost_types::Struct)
 // ========================================================================================
 
 /// Largest integer exactly representable as `f64` (2^53 - 1). Integral

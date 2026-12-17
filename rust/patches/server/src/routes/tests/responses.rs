@@ -175,7 +175,7 @@ async fn responses_rejects_invalid_controls_before_inference() {
 async fn responses_accepts_codex_controls_and_metadata_boundaries() {
     let (app, engine_task) = test_app_with_engine_handle().await;
     let metadata = (0..16)
-        .map(|i| (format!("{i:064}"), "é".repeat(512)))
+        .map(|i| (format!("{i:064}"), "\u{e9}".repeat(512)))
         .collect::<std::collections::HashMap<_, _>>();
     let response = responses_stream_terminal(
         &app,

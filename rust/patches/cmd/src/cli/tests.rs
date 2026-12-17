@@ -2429,15 +2429,19 @@ fn frontend_args_json_rejects_unsupported_fields() {
     ])
     .unwrap_err();
 
-    expect![[r#"
-        error: invalid value '{"model_tag":"Qwen/Qwen3-0.6B","uvicorn_log_level":"debug"}' for '--args-json <JSON>': 
-        The following arguments are not implemented in Rust frontend yet:
-        - uvicorn_log_level
-
-        Remove these arguments to continue.
-
-        For more information, try '--help'.
-    "#]].assert_eq(&error.to_string());
+    // Keep the space before the first newline explicit for whitespace checks.
+    assert_eq!(
+        error.to_string(),
+        concat!(
+            "error: invalid value '{\"model_tag\":\"Qwen/Qwen3-0.6B\",\"uvicorn_log_level\":\"debug\"}' for '--args-json <JSON>':\x20\n",
+            "The following arguments are not implemented in Rust frontend yet:\n",
+            "- uvicorn_log_level\n",
+            "\n",
+            "Remove these arguments to continue.\n",
+            "\n",
+            "For more information, try '--help'.\n",
+        )
+    );
 }
 
 #[test]

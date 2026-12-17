@@ -131,8 +131,8 @@
       "block_size": 5,
       "num_lookahead_tokens": 0,
       "lora": {
-        "name": "adapter-é",
-        "path": "/m/é"
+        "name": "adapter-\u00e9",
+        "path": "/m/\u00e9"
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -205,8 +205,8 @@
       "block_size": 5,
       "num_lookahead_tokens": 1,
       "lora": {
-        "name": "adapter-é",
-        "path": "/m/é"
+        "name": "adapter-\u00e9",
+        "path": "/m/\u00e9"
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -276,8 +276,8 @@
       "block_size": 5,
       "num_lookahead_tokens": 3,
       "lora": {
-        "name": "adapter-é",
-        "path": "/m/é"
+        "name": "adapter-\u00e9",
+        "path": "/m/\u00e9"
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -416,8 +416,8 @@
       "block_size": 5,
       "num_lookahead_tokens": 0,
       "lora": {
-        "name": "adapter-é",
-        "path": "/m/é"
+        "name": "adapter-\u00e9",
+        "path": "/m/\u00e9"
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -490,8 +490,8 @@
       "block_size": 5,
       "num_lookahead_tokens": 1,
       "lora": {
-        "name": "adapter-é",
-        "path": "/m/é"
+        "name": "adapter-\u00e9",
+        "path": "/m/\u00e9"
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],
@@ -561,8 +561,8 @@
       "block_size": 5,
       "num_lookahead_tokens": 3,
       "lora": {
-        "name": "adapter-é",
-        "path": "/m/é"
+        "name": "adapter-\u00e9",
+        "path": "/m/\u00e9"
       },
       "cache_salt": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
       "prompt_token_ids": [0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 0, 1, 23, 24, 255, 256, 65535, 65536, 151645, 2147483647, 7, 8],

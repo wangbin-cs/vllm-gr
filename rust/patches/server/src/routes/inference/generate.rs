@@ -1041,17 +1041,17 @@ mod tests {
         // Expected values are numpy2base64 of the same arrays.
         let cases = [
             (
-                // np.arange(12, dtype=np.uint8).reshape(2, 3, 2)
+                // np.array(range(12), dtype=np.uint8).reshape(2, 3, 2)
                 WireNdArray::from_raw(TensorDtype::U8, vec![2, 3, 2], (0..12).collect()),
                 "k05VTVBZAQB2AHsnZGVzY3InOiAnfHUxJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDIsIDMsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAQIDBAUGBwgJCgs=",
             ),
             (
-                // np.arange(6, dtype="<i4").reshape(3, 1, 2)
+                // np.array(range(6), dtype="<i4").reshape(3, 1, 2)
                 WireNdArray::from_i32(vec![3, 1, 2], (0..6).collect()).unwrap(),
                 "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDMsIDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAAAAQAAAAIAAAADAAAABAAAAAUAAAA=",
             ),
             (
-                // np.arange(3, dtype="<u2")
+                // np.array(range(3), dtype="<u2")
                 WireNdArray::from_raw(TensorDtype::U16, vec![3], vec![0, 0, 1, 0, 2, 0]),
                 "k05VTVBZAQB2AHsnZGVzY3InOiAnPHUyJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDMsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAEAAgA=",
             ),
