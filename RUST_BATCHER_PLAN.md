@@ -9,18 +9,18 @@ belong in Phase 1.
 ## Architecture
 
 ```text
-GR gRPC -> GrBatcher -> RequestQueue -> Trigger -> ReadyQueue -> BatchScheduler
-              ^                                                         |
-              |                                               select idle Client
-              |                                                    |
-              +---- split results by original request <-------- Client 0..7
-                                                               | one per replica
-                                                               v
-                                                          Engine Core (DP=1)
+GR gRPC -> GrBatcher -> RequestQueue -> Trigger -> ReadyQueue
+               ^                                      |
+               |                                BatchScheduler
+               |                                      |
+               +---- split results by ID <---- one idle Client (0..7)
+                                                      |
+                                               Engine Core (DP=1)
 ```
 
 All replicas share both queues. Never select a replica before batching.
-The batch scheduler reserves one idle client per batch and starts an async call.
+The frontend batch scheduler (`BatchScheduler`) selects one idle client per
+batch. The Engine Core scheduler still controls model execution on that replica.
 No per-client backlog or dedicated sender is needed. The ordinary LLM path stays unchanged.
 
 ## Workspace and ownership
@@ -60,7 +60,7 @@ Upstream generic hooks can replace local patches individually when available.
 | P5 | End-to-end release checks | Verify real one- and eight-replica runs, correctness, overload and recovery. Ship launch instructions, metrics and Rust CI. |
 | P6 | Optional result cache | Require version-aware reads, writes and invalidation. Keep disabled if the version contract is unavailable. |
 
-Start with P0. P1 and P2-P3 can proceed independently after P0. P4 needs
+See the [workspace instructions](rust/README.md) for P0. P1 and P2-P3 can proceed independently after P0. P4 needs
 both. P5 closes the core serving milestone. P6 is a separate review.
 
 ### P0: prove the partial source import
