@@ -1496,6 +1496,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gr-batcher"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5211,6 +5223,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "vllm-metrics",
  "zeromq",
 ]
@@ -5310,6 +5323,7 @@ dependencies = [
  "educe",
  "expect-test",
  "futures",
+ "gr-batcher",
  "http-body",
  "hyper",
  "hyper-util",
@@ -5339,6 +5353,8 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tonic-prost",
+ "tonic-prost-build",
  "tower",
  "tower-http",
  "tracing",

@@ -28,6 +28,7 @@ use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
+mod gr;
 pub(crate) mod imp;
 mod output_channel;
 mod readiness;

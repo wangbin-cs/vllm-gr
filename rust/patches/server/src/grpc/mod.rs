@@ -5,6 +5,8 @@
 
 mod control;
 mod convert;
+#[cfg(feature = "gr-batcher")]
+pub mod gr;
 mod health;
 mod inference;
 mod media;

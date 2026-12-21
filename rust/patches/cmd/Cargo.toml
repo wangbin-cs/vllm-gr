@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = []
+gr-batcher = ["vllm-server/gr-batcher"]
 native-tls-vendored = ["dep:native-tls-vendored"]
 
 [dependencies]

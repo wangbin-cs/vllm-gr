@@ -79,6 +79,56 @@ pub struct EngineCoreEvent {
     pub timestamp: f64,
 }
 
+// GR uses the same KV field as ordinary requests but its byte columns cannot
+// round-trip through JSON. Keep the public JSON field for upstream consumers.
+struct DecodeOutput;
+
+impl<'de> serde_with::DeserializeAs<'de, EngineCoreOutput> for DecodeOutput {
+    fn deserialize_as<D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<EngineCoreOutput, D::Error> {
+        let raw: EngineCoreOutput<OpaqueValue> = AllowTrailingFields::deserialize_as(d)?;
+        let mut output: EngineCoreOutput = EngineCoreOutput {
+            kv_transfer_params: None,
+            request_id: raw.request_id,
+            new_token_ids: raw.new_token_ids,
+            new_logprobs: raw.new_logprobs,
+            new_prompt_logprobs_tensors: raw.new_prompt_logprobs_tensors,
+            pooling_output: raw.pooling_output,
+            finish_reason: raw.finish_reason,
+            stop_reason: raw.stop_reason,
+            events: raw.events,
+            gr_batch_result: raw.gr_batch_result,
+            ec_transfer_params: raw.ec_transfer_params,
+            trace_headers: raw.trace_headers,
+            prefill_stats: raw.prefill_stats,
+            routed_experts: raw.routed_experts,
+            num_nans_in_logits: raw.num_nans_in_logits,
+            mm_cache_miss_hashes: raw.mm_cache_miss_hashes,
+            new_sampling_mask: raw.new_sampling_mask,
+            spec_decode_metrics: raw.spec_decode_metrics,
+            prompt_token_id_logprobs: raw.prompt_token_id_logprobs,
+            error: raw.error,
+            watermarking: raw.watermarking,
+        };
+        if let Some(kv) = raw.kv_transfer_params {
+            match *kv {
+                OpaqueValue::Map(mut pairs)
+                    if pairs.len() == 1 && pairs[0].0.as_str() == Some("gr_batch_result") =>
+                {
+                    output.gr_batch_result = Some(Box::new(pairs.remove(0).1));
+                }
+                value => {
+                    output.kv_transfer_params = Some(Box::new(
+                        rmpv::ext::from_value(value).map_err(serde::de::Error::custom)?,
+                    ))
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
 /// Engine-core output for a single request.
 ///
 /// Original Python definition:
@@ -88,7 +138,7 @@ pub struct EngineCoreEvent {
 /// features) are boxed: outputs are moved by value through the dispatcher and
 /// the request stream once per engine step, so their inline size matters.
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple, DefaultFromSerde)]
-pub struct EngineCoreOutput {
+pub struct EngineCoreOutput<K: Serialize + serde::de::DeserializeOwned = serde_json::Value> {
     pub request_id: String,
     pub new_token_ids: Vec<u32>,
     /// Decoded sample logprobs for the newly generated positions in this
@@ -107,8 +157,11 @@ pub struct EngineCoreOutput {
     pub stop_reason: Option<StopReason>,
     #[serde(default)]
     pub events: Option<Vec<EngineCoreEvent>>,
-    #[serde(default)]
-    pub kv_transfer_params: Option<Box<serde_json::Value>>,
+    #[serde(default = "Option::default")]
+    pub kv_transfer_params: Option<Box<K>>,
+    /// Binary GR terminal payload, extracted from the KV envelope on receive.
+    #[serde(skip)]
+    pub gr_batch_result: Option<Box<OpaqueValue>>,
     #[serde(default)]
     pub ec_transfer_params: Option<Box<serde_json::Value>>,
     #[serde(default)]
@@ -253,7 +306,7 @@ struct WireEngineCoreOutputs {
     engine_index: u32,
     /// Outputs grouped for this client in the current engine tick.
     // Match msgspec's append-only schema evolution, including Omni extensions.
-    #[serde_as(deserialize_as = "Vec<AllowTrailingFields>")]
+    #[serde_as(deserialize_as = "Vec<DecodeOutput>")]
     #[serde(default)]
     outputs: Vec<EngineCoreOutput>,
     #[serde(default)]
@@ -590,6 +643,7 @@ mod tests {
                             stop_reason: None,
                             events: None,
                             kv_transfer_params: None,
+                            gr_batch_result: None,
                             ec_transfer_params: None,
                             trace_headers: None,
                             prefill_stats: None,

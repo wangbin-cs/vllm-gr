@@ -14,6 +14,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Public error type for the Rust engine-core client.
 #[derive(Debug, Error, Macro)]
 pub enum Error {
+    #[error("GR beam batch: {message}")]
+    GrBatch { message: String },
+    #[error("GR batch {batch_id} was aborted")]
+    GrAborted { batch_id: String },
     #[error("messagepack encode failed for {target_type}: {message}")]
     Encode {
         target_type: &'static str,

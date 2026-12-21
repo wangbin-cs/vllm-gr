@@ -28,6 +28,7 @@ pub enum EngineCoreRequestType {
     Abort = 1,
     StartDpWave = 2,
     Utility = 3,
+    SubmitGrSession = 0x0a,
 }
 
 impl EngineCoreRequestType {
@@ -43,6 +44,7 @@ impl EngineCoreRequestType {
             1 => Some(Self::Abort),
             2 => Some(Self::StartDpWave),
             3 => Some(Self::Utility),
+            0x0a => Some(Self::SubmitGrSession),
             _ => None,
         }
     }
@@ -55,6 +57,7 @@ impl EngineCoreRequestType {
             Self::Abort => b"\x01",
             Self::StartDpWave => b"\x02",
             Self::Utility => b"\x03",
+            Self::SubmitGrSession => b"\x0a",
         })
     }
 }
@@ -75,14 +78,16 @@ pub struct ReasoningParserKwargs {
 /// Original Python definition:
 /// <https://github.com/vllm-project/vllm/blob/3f5bd482f5c1a5dbdffbbf68d624e20bb7032013/vllm/v1/engine/__init__.py#L80-L129>
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple, DefaultFromSerde)]
-pub struct EngineCoreRequest {
+pub struct EngineCoreRequest<
+    Params: Serialize + serde::de::DeserializeOwned + Default = EngineCoreSamplingParams,
+> {
     pub request_id: String,
-    /// A rank-1 uint32 array, so that a long prompt goes in its own auxiliary
+    /// A rank-1 array (uint32 for Add, int64 for GR), so that a long prompt goes in its own auxiliary
     /// frame and the engine copies it into a buffer, not one int per token.
     pub prompt_token_ids: Option<WireNdArray>,
     /// Multimodal features attached to the request.
     pub mm_features: Option<MmFeatures>,
-    pub sampling_params: Option<EngineCoreSamplingParams>,
+    pub sampling_params: Option<Params>,
     /// Pooling parameters are preserved in the schema but not yet strongly
     /// typed.
     pub pooling_params: Option<OpaqueValue>,
