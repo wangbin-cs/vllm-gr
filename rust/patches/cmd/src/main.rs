@@ -121,6 +121,13 @@ async fn async_main(cli: Cli) -> Result<()> {
             vllm_bench::run(bench_args).await
         }
         Command::Serve(args) => {
+            // Independent replicas have their own handshakes, outside managed DP.
+            #[cfg(feature = "gr-batcher")]
+            if args.gr.enable_gr_batcher {
+                info!(model = %args.runtime.model.id, "using external GR replicas");
+                return vllm_server::gr::serve(args.into_gr_config()?, shutdown_signal()).await;
+            }
+
             let topology = args.data_parallel_lb.resolve(&args.managed_engine, args.headless)?;
             let handshake_port = args.managed_engine.resolve_handshake_port()?;
 

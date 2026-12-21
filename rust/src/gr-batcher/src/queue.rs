@@ -12,18 +12,25 @@ pub(crate) struct Entry {
     pub member: Member,
 }
 
+/// The first internal ID isolates an explicit batch from compatible singles.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GroupKey<K> {
+    pub key: K,
+    pub explicit: Option<RequestId>,
+}
+
 pub(crate) struct RequestQueue<K> {
-    pub groups: HashMap<K, VecDeque<Entry>>,
+    pub groups: HashMap<GroupKey<K>, VecDeque<Entry>>,
 }
 
 pub(crate) enum Action<K> {
-    Batch(K, Vec<RequestId>),
+    Batch(GroupKey<K>, Vec<RequestId>),
     Abort(RequestId, Error),
     Wait(Option<Instant>),
 }
 
 impl<K: Eq + Hash + Clone> RequestQueue<K> {
-    pub fn remove(&mut self, key: &K, id: RequestId) -> Member {
+    pub fn remove(&mut self, key: &GroupKey<K>, id: RequestId) -> Member {
         let group = self.groups.get_mut(key).expect("queued key");
         let pos = group.iter().position(|e| e.meta.id == id).expect("queued request");
         let item = group.remove(pos).unwrap();
@@ -49,6 +56,12 @@ impl<K: Eq + Hash + Clone> RequestQueue<K> {
         for (key, entries) in &self.groups {
             let first = entries[0].meta.id;
             if best.is_some_and(|id| first > id) {
+                continue;
+            }
+            if key.explicit.is_some() {
+                // Already validated as one legal engine batch at admission.
+                action = Action::Batch(key.clone(), entries.iter().map(|e| e.meta.id).collect());
+                best = Some(first);
                 continue;
             }
             let mut budget = limits.max_batch_tokens;
@@ -129,9 +142,18 @@ mod tests {
         let now = Instant::now();
         let q = RequestQueue {
             groups: HashMap::from([
-                (1, VecDeque::from([entry(0, 1, now)])),
                 (
-                    2,
+                    GroupKey {
+                        key: 1,
+                        explicit: None,
+                    },
+                    VecDeque::from([entry(0, 1, now)]),
+                ),
+                (
+                    GroupKey {
+                        key: 2,
+                        explicit: None,
+                    },
                     VecDeque::from([entry(1, 1, now + Duration::from_millis(1))]),
                 ),
             ]),
@@ -148,7 +170,7 @@ mod tests {
             matches!(q.poll(&limits,&trigger,now+Duration::from_millis(5),false),Action::Wait(Some(t)) if t==now+trigger.max_wait)
         );
         assert!(
-            matches!(q.poll(&limits,&trigger,now+Duration::from_millis(20),false),Action::Batch(1,ids) if ids==[RequestId(0)])
+            matches!(q.poll(&limits,&trigger,now+Duration::from_millis(20),false),Action::Batch(GroupKey{key:1,..},ids) if ids==[RequestId(0)])
         );
     }
 
@@ -165,7 +187,10 @@ mod tests {
                 for budget in 1..=8 {
                     let q = RequestQueue {
                         groups: HashMap::from([(
-                            (),
+                            GroupKey {
+                                key: (),
+                                explicit: None,
+                            },
                             (0..count).map(|i| entry(i as u64, 8, now)).collect(),
                         )]),
                     };
@@ -178,7 +203,7 @@ mod tests {
                     };
                     let expected = sizes.iter().copied().filter(|&n| n <= count.min(budget)).max();
                     match q.poll(&limits, &trigger, now + trigger.max_wait, false) {
-                        Action::Batch((), ids) => {
+                        Action::Batch(_, ids) => {
                             assert_eq!(Some(ids.len()), expected);
                             assert!(ids.iter().enumerate().all(|(i, id)| id.0 == i as u64));
                         }

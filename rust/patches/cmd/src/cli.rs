@@ -7,6 +7,8 @@
 //! - Engine args: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/engine/arg_utils.py#L657-L1311>
 //! - Environment variables: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/envs.py#L472>
 
+#[cfg(feature = "gr-batcher")]
+mod gr;
 mod model;
 mod ssl;
 mod unsupported;
@@ -70,6 +72,19 @@ impl Cli {
         T: Into<OsString>,
     {
         let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
+        // Otherwise the managed-engine parser forwards unknown options to Python.
+        #[cfg(not(feature = "gr-batcher"))]
+        if args.get(1).is_some_and(|arg| arg == "serve")
+            && args
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--enable-gr-batcher")
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::UnknownArgument,
+                "--enable-gr-batcher requires a build with --features gr-batcher\n",
+            ));
+        }
         let repartitioned_args = repartition_managed_engine_args::<Self>(&args, Some("serve"))?;
         <Self as Parser>::try_parse_from(&repartitioned_args).inspect(|cli| {
             if let Command::Serve(serve) = &cli.command
@@ -1253,11 +1268,16 @@ impl FrontendArgs {
 #[educe(Debug)]
 #[command(override_usage = "vllm-rs serve <MODEL> [OPTIONS] [-- <PYTHON_ARGS>...]")]
 pub struct ServeArgs {
+    #[cfg(feature = "gr-batcher")]
+    #[command(flatten)]
+    #[educe(Debug(ignore))]
+    pub gr: Box<gr::GrArgs>,
+
     /// Only launch the managed Python headless engine and do not start the Rust
     /// frontend.
     #[arg(long)]
     pub headless: bool,
-    /// HTTP bind host for the OpenAI-compatible server.
+    /// Bind host for the HTTP and gRPC listeners.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
     /// HTTP bind port for the OpenAI-compatible server.
@@ -1266,8 +1286,7 @@ pub struct ServeArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference and Control services. When not set, no
-    /// gRPC server is started.
+    /// TCP port for the selected gRPC service. Omit to disable gRPC.
     #[arg(long)]
     pub grpc_port: Option<u16>,
 

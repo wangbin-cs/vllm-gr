@@ -56,7 +56,7 @@ pub struct GrBeamParams {
 }
 
 impl GrBeamParams {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let valid = |x| (1..=1024).contains(&x);
         if !valid(self.beam_width)
             || self.max_tokens == 0

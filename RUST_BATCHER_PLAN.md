@@ -118,7 +118,10 @@ both. P5 closes the core serving milestone. P6 is a separate review.
 
 ### P4-P5: serving contracts
 
-- Branch before the ordinary Chat/Text/Llm state is constructed. In GR mode,
+- Use `vllm-rs serve MODEL --enable-gr-batcher --grpc-port PORT` with
+  `--gr-handshake-addresses` for external replicas. See the
+  [launch example](rust/README.md#gr-grpc-smoke-test). Branch before managed
+  engine startup and ordinary Chat/Text/Llm initialization. In GR mode,
   create a single shared batcher plus one client per configured endpoint. Bind every
   GR handler to the same batcher. Reject invalid limits or duplicate endpoints.
 - Use the existing [gRPC schema](vllm_gr/entrypoints/grpc/proto/vllm_engine.proto).
@@ -126,7 +129,7 @@ both. P5 closes the core serving milestone. P6 is a separate review.
   its [gRPC fixtures](tests/entrypoints/grpc/test_grpc_entry.py). Match
   tokenized inputs, normalized beam and output options, errors and binary output.
   Preserve Generate's terminal stream. Keep an explicit GenerateBatch atomic,
-  including its member cancellation semantics. Support Abort and HealthCheck.
+  including its member cancellation semantics. Support HealthCheck. Return UNIMPLEMENTED for explicit Abort.
 - Proposed configuration: enable switch, replica endpoints, sample/token/cost
   triggers, maximum batch wait, ready batch expiry, queue capacity and RPC timeout.
   Use one client per [independent replica](vllm_gr/config/execution.py).

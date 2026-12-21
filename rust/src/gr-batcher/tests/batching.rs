@@ -612,3 +612,80 @@ async fn concurrent_producers_cancellation_and_out_of_order_completion() {
     .await
     .expect("batching stalled");
 }
+
+#[tokio::test(start_paused = true)]
+async fn explicit_batches_stay_intact_while_singletons_coalesce() {
+    let (b, mut rx) = setup();
+    let one = b.generate_batch(vec![req(1)]).unwrap();
+    let pair = b.generate_batch(vec![req(3), req(2)]).unwrap();
+    let second = b.generate_batch(vec![req(4), req(5)]).unwrap();
+    let start = Instant::now();
+    complete(&mut rx, &[3, 2]).await;
+    complete(&mut rx, &[4, 5]).await;
+    assert_eq!(Instant::now(), start);
+    let others: Vec<_> = (6..9).map(|i| b.generate(req(i)).unwrap()).collect();
+    complete(&mut rx, &[1, 6, 7, 8]).await;
+    for (ticket, expected) in one
+        .into_iter()
+        .chain(pair)
+        .chain(second)
+        .chain(others)
+        .zip([1, 3, 2, 4, 5, 6, 7, 8])
+    {
+        assert_eq!(ticket.wait().await.unwrap(), expected);
+    }
+    assert_eq!(b.outstanding(), 0);
+}
+
+#[test]
+fn explicit_batch_rejections_leave_no_partial_reservations() {
+    let (b, _rx) = Batcher::new(
+        Limits {
+            capacity: 4,
+            ..limits()
+        },
+        ThresholdTrigger::default(),
+    )
+    .unwrap();
+    let existing = b.generate(req(9)).unwrap();
+    let mut other = req(2);
+    other.key = 1;
+    let mut invalid = req(2);
+    invalid.tokens = vec![-1];
+    let oversized = (0..4)
+        .map(|i| Request {
+            tokens: vec![1; 9],
+            ..req(i)
+        })
+        .collect();
+    for (requests, expected) in [
+        (vec![], Error::NoLegalBatch),
+        (vec![req(1), req(2), req(3)], Error::NoLegalBatch),
+        (vec![req(1), req(1)], Error::InvalidRequest),
+        (vec![req(1), invalid], Error::InvalidRequest),
+        (vec![req(1), other], Error::InvalidRequest),
+        (vec![req(1), req(9)], Error::Duplicate),
+        (oversized, Error::Oversized),
+        ((0..4).map(req).collect(), Error::Full),
+    ] {
+        assert_eq!(b.generate_batch(requests).err(), Some(expected));
+        assert_eq!(b.outstanding(), 1);
+    }
+    drop(existing);
+    assert_eq!(b.outstanding(), 0);
+}
+
+#[tokio::test]
+async fn queued_explicit_batch_cancellation_and_shutdown_release_all_members() {
+    let (b, rx) = setup();
+    let mut pair = b.generate_batch(vec![req(1), req(2)]).unwrap();
+    drop(pair.pop());
+    assert_eq!(pair.pop().unwrap().wait().await, Err(Error::Cancelled));
+    assert_eq!(b.outstanding(), 0);
+    let retry = b.generate_batch(vec![req(1), req(2)]).unwrap();
+    drop(rx);
+    for ticket in retry {
+        assert_eq!(ticket.wait().await, Err(Error::Closed));
+    }
+    assert_eq!(b.outstanding(), 0);
+}

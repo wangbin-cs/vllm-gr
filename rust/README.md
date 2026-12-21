@@ -154,3 +154,80 @@ target/debug/examples/external_engine_gr --handshake-address tcp://127.0.0.1:279
 The example checks cancellation and resubmission of the first pair, then
 writes one int32 token file and one float32 score file per input. Stop the
 headless core separately after the client exits.
+
+## GR gRPC smoke test
+
+Build with `protoc` available. Start the headless core as above with
+`gr.beam_batch_sizes: [1, 2, 4]` and matching Beam widths, candidate widths
+and result width. This example assumes a vocabulary of 24576.
+
+```bash
+cargo build --locked -p vllm-cmd --features gr-batcher
+VLLM_LOGGING_LEVEL=INFO target/debug/vllm-rs serve "$MODEL" --enable-gr-batcher \
+  --gr-handshake-addresses tcp://127.0.0.1:27945 --host 127.0.0.1 --grpc-port 27965 \
+  --gr-vocab-size 24576 --gr-beam-widths 256,512,1024 --gr-candidate-widths 256,128,64 \
+  --gr-result-width 1000 --gr-batch-sizes 1,2,4 --gr-batch-size 4 --gr-flush-ms 10 \
+  --gr-ready-ttl-ms 110
+```
+
+The switch selects a loopback-only GR gRPC listener. The model argument is
+a log label. Each external core loads its own model. The Rust process skips
+managed engine startup, HTTP, Chat, Text and Llm. Without the switch,
+`serve` retains its upstream behavior, including when `--grpc-port` is set.
+The Python-supervised `frontend` command is unchanged.
+
+`--gr-batch-sizes` lists legal engine sizes (default 1,2,4). The sample
+trigger (`--gr-batch-size`, default 4) and the wait limit (`--gr-flush-ms`,
+default 10) apply to compatible pending requests. Ready batches expire
+after `--gr-ready-ttl-ms` (default 110). Admission capacity is controlled by
+`--gr-capacity` (default 100).
+
+Use `vllm.grpc.engine.VllmEngine/GenerateBatch` with
+`binary_beam_output=true`. The request wraps the existing tokenized
+`GenerateRequest`. For example, with the Python gRPC stub and a prepared
+`GenerateRequest` named `req`:
+
+```python
+from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2 as pb
+
+reply = stub.GenerateBatch(pb.BatchGenerateRequest(
+    batch_id="batch-1", requests=[req], binary_beam_output=True,
+))
+beams = reply.items[0].binary_beams
+assert (beams.count, beams.steps) == (1000, 3)
+assert len(beams.output_ids_i32_le) == 1000 * 3 * 4
+assert len(beams.cumulative_logprobs_f32_le) == 1000 * 4
+```
+
+For this profile, set temperature 0, ignore_eos true, max_tokens 3,
+beam_width 1024 and result_width 1000. Use distinct request IDs and the
+same length penalty. Send four concurrent single-item RPCs. Expect one
+`GR batch submitted` log with `samples=4` and one binary response per RPC.
+Repeat with two concurrent calls and one call to exercise timed flushes.
+
+A multi-item RPC must match an allowed batch size and have compatible
+Beam parameters. It stays together as one engine submission. Results follow
+input order and preserve external IDs. Compare the two little-endian columns
+against Python `GenerateBatch` with the same inputs and batch size.
+
+For multiple independent replicas, repeat the handshake flag in the command
+above. Start a separate headless core with DP size 1 on each matching port:
+
+```bash
+--gr-handshake-addresses tcp://127.0.0.1:27945 \
+--gr-handshake-addresses tcp://127.0.0.1:27946 \
+--gr-handshake-addresses tcp://127.0.0.1:27947 \
+--gr-handshake-addresses tcp://127.0.0.1:27948
+```
+
+All replicas must serve the same model, vocabulary and Beam profile. One
+batcher uses the smallest advertised context and token budgets. Each batch
+goes to one idle client, with at most one in-flight batch per client. The
+loopback listener starts after all replicas connect. HealthCheck reports
+healthy only when all client health signals are true. The submission log
+identifies each replica by its zero-based position in the argument list.
+
+`Generate` retains its terminal stream for existing clients. `HealthCheck`
+is available. Nonbinary `GenerateBatch`, explicit `Abort` and other RPCs
+return `UNIMPLEMENTED`. Dropping an RPC releases its logical tickets.
+Already dispatched work can finish on the GPU.

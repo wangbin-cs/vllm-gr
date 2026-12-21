@@ -3795,3 +3795,11 @@ fn serve_revision_reaches_frontend_and_managed_engine() {
     let engine = args.to_managed_engine_config(1234, &topology(&args), None);
     assert!(engine.python_args.windows(2).any(|args| args == ["--revision", "release"]));
 }
+
+#[cfg(not(feature = "gr-batcher"))]
+#[test]
+fn gr_switch_is_not_forwarded_to_python_without_feature() {
+    let error =
+        Cli::try_parse_from(["vllm-rs", "serve", "sid", "--enable-gr-batcher"]).unwrap_err();
+    assert!(error.to_string().contains("--features gr-batcher"));
+}

@@ -20,7 +20,7 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use queue::{Action, Entry, RequestQueue};
+use queue::{Action, Entry, GroupKey, RequestQueue};
 pub use trigger::{Candidate, Decision, Group, Limits, ThresholdTrigger, Trigger};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -101,7 +101,7 @@ pub trait GrEngine<K, R>: Send + Sync {
 }
 
 enum Place<K> {
-    Queued(K),
+    Queued(GroupKey<K>),
     Fixed(Uuid),
 }
 struct Slot<K, R> {
@@ -142,7 +142,17 @@ impl<K: Eq + Hash + Clone, R> State<K, R> {
         };
         match slot.place {
             Place::Queued(key) => {
-                self.queue.remove(&key, id);
+                if key.explicit.is_some() {
+                    let group = self.queue.groups.remove(&key).unwrap();
+                    for entry in group {
+                        if let Some(peer) = self.take(entry.meta.id) {
+                            self.reserved -= 1;
+                            let _ = peer.tx.send(Err(error.clone()));
+                        }
+                    }
+                } else {
+                    self.queue.remove(&key, id);
+                }
                 self.reserved -= 1;
             }
             Place::Fixed(batch) => {
@@ -197,9 +207,84 @@ impl<K: Clone + Eq + Hash, R> GrBatcher<K, R> {
         Ok((Self(inner.clone()), BatchReceiver(inner)))
     }
 
+    fn validate_request(&self, request: &Request<K>) -> Result<(), Error> {
+        let limits = &self.0.limits;
+        let n = request.tokens.len();
+        if n > limits.max_prompt_tokens || n > limits.max_batch_tokens - (limits.batch_sizes[0] - 1)
+        {
+            return Err(Error::Oversized);
+        }
+        if request.caller_id.is_empty()
+            || n == 0
+            || request.tokens.iter().any(|&t| t < 0 || t >= i64::from(limits.vocab_size))
+        {
+            return Err(Error::InvalidRequest);
+        }
+        self.0.trigger.validate_cost(request.cost)
+    }
+
     /// Admission is synchronous. Dropping the returned ticket cancels just this caller.
     pub fn generate(&self, request: Request<K>) -> Result<Ticket<K, R>, Error> {
+        self.validate_request(&request)?;
+        let mut state = self.0.state.lock();
+        self.check_admission(&state, std::slice::from_ref(&request))?;
+        let ticket = self.enqueue(&mut state, request, None);
+        drop(state);
+        self.0.changed.notify_one();
+        Ok(ticket)
+    }
+
+    /// Singles share the normal trigger. Multiple members are admitted together
+    /// and dispatched as one fixed batch through the same scheduler.
+    pub fn generate_batch(
+        &self,
+        mut requests: Vec<Request<K>>,
+    ) -> Result<Vec<Ticket<K, R>>, Error> {
+        if requests.len() == 1 {
+            return self.generate(requests.pop().unwrap()).map(|ticket| vec![ticket]);
+        }
         let limits = &self.0.limits;
+        if !limits.batch_sizes.contains(&requests.len()) {
+            return Err(Error::NoLegalBatch);
+        }
+        let mut budget = limits.max_batch_tokens;
+        for (i, request) in requests.iter().enumerate() {
+            self.validate_request(request)?;
+            if request.key != requests[0].key
+                || requests[..i].iter().any(|r| r.caller_id == request.caller_id)
+            {
+                return Err(Error::InvalidRequest);
+            }
+            budget = budget.checked_sub(request.tokens.len()).ok_or(Error::Oversized)?;
+        }
+        let mut state = self.0.state.lock();
+        self.check_admission(&state, &requests)?;
+        let explicit = Some(RequestId(state.next_id));
+        let tickets = requests.into_iter().map(|r| self.enqueue(&mut state, r, explicit)).collect();
+        drop(state);
+        self.0.changed.notify_one();
+        Ok(tickets)
+    }
+
+    fn check_admission(&self, state: &State<K, R>, requests: &[Request<K>]) -> Result<(), Error> {
+        if state.closed || state.next_id.checked_add(requests.len() as u64).is_none() {
+            return Err(Error::Closed);
+        }
+        if requests.iter().any(|r| state.callers.contains_key(&r.caller_id)) {
+            return Err(Error::Duplicate);
+        }
+        if requests.len() > self.0.limits.capacity - state.reserved {
+            return Err(Error::Full);
+        }
+        Ok(())
+    }
+
+    fn enqueue(
+        &self,
+        state: &mut State<K, R>,
+        request: Request<K>,
+        explicit: Option<RequestId>,
+    ) -> Ticket<K, R> {
         let Request {
             caller_id,
             key,
@@ -207,30 +292,10 @@ impl<K: Clone + Eq + Hash, R> GrBatcher<K, R> {
             trie_id,
             cost,
         } = request;
+        let key = GroupKey { key, explicit };
         let n = tokens.len();
-        if n > limits.max_prompt_tokens || n > limits.max_batch_tokens - (limits.batch_sizes[0] - 1)
-        {
-            return Err(Error::Oversized);
-        }
-        if caller_id.is_empty()
-            || n == 0
-            || tokens.iter().any(|&t| t < 0 || t >= i64::from(limits.vocab_size))
-        {
-            return Err(Error::InvalidRequest);
-        }
-        self.0.trigger.validate_cost(cost)?;
-        let mut state = self.0.state.lock();
-        if state.closed {
-            return Err(Error::Closed);
-        }
-        if state.callers.contains_key(&caller_id) {
-            return Err(Error::Duplicate);
-        }
-        if state.reserved >= limits.capacity {
-            return Err(Error::Full);
-        }
         let id = RequestId(state.next_id);
-        state.next_id = state.next_id.checked_add(1).ok_or(Error::Closed)?;
+        state.next_id += 1;
         let (tx, rx) = oneshot::channel();
         state.reserved += 1;
         state.callers.insert(caller_id.clone(), id);
@@ -255,13 +320,11 @@ impl<K: Clone + Eq + Hash, R> GrBatcher<K, R> {
                 trie_id,
             },
         });
-        drop(state);
-        self.0.changed.notify_one();
-        Ok(Ticket {
+        Ticket {
             inner: self.0.clone(),
             id,
             rx,
-        })
+        }
     }
 
     pub fn abort(&self, caller: &str) -> bool {
@@ -401,7 +464,7 @@ impl<K: Clone + Eq + Hash, R> BatchReceiver<K, R> {
                     Next::Batch(
                         Batch {
                             id: batch,
-                            key,
+                            key: key.key,
                             members,
                         },
                         Completion {

@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gr-batcher = {path = "../../src/gr-batcher", optional = true}
+tonic-prost = {workspace = true, optional = true}
 anyhow.workspace = true
 asynk-strim-attr.workspace = true
 auto_enums.workspace = true
@@ -72,3 +74,9 @@ zeromq.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+gr-batcher = ["dep:gr-batcher", "dep:tonic-prost", "dep:tonic-prost-build"]
+
+[build-dependencies]
+tonic-prost-build = { workspace = true, optional = true }

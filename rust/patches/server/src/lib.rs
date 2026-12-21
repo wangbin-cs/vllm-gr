@@ -7,6 +7,8 @@ mod config;
 mod error;
 mod fingerprint;
 mod grpc;
+#[cfg(feature = "gr-batcher")]
+pub use grpc::gr;
 mod listener;
 mod lora;
 mod middleware;
