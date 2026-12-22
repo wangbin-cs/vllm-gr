@@ -1,0 +1,5 @@
+capacity: 100
+execution_timeout_ms: 90000
+trigger: {type: threshold, batch_size: 4, flush_ms: 10}
+batch_scheduler: {type: lifo}
+cleanup: {type: batch_expiry, ttl_ms: 110}

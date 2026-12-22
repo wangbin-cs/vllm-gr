@@ -1,0 +1,13 @@
+attention-config:
+  backend: CUSTOM
+gr:
+  constraint_mode: none
+  beam_width: [256, 512, 1024]
+  candidate_width: [256, 128, 64]
+  max_decode_steps: 3
+  result_width: 1000
+  worker_decision: true
+  beam_batch_sizes: [1, 2, 4]
+  beam_graph_enabled: true
+  prefill_graph_enabled: false
+  prefix_policy: "off"

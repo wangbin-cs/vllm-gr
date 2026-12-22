@@ -1,61 +1,102 @@
-# Rust frontend workspace
+# Standalone Rust GR frontend
 
-This opt-in workspace builds the upstream `vllm-rs` CLI. The [development
-plan](../RUST_BATCHER_PLAN.md) tracks the GR path. The Python installation
-does not invoke Cargo.
+`vllm-gr-rs serve` accepts the existing [GR gRPC protocol](../vllm_gr/entrypoints/grpc/proto/vllm_engine.proto).
+The Python package and CLI remain independent of Cargo.
 
-## Build and check
-
-Run from this directory with rustup, a C/C++ toolchain, pkg-config and OpenSSL
-development headers. Rustup reads the pinned toolchain from
-[rust-toolchain.toml](rust-toolchain.toml). The first build fetches Git and
-crates.io dependencies. The client compatibility test also needs `uv` on PATH.
-
-```bash
-cargo build --locked -p vllm-cmd
-cargo run --locked -p vllm-cmd -- --help
-target/debug/vllm-rs serve --help
-cargo test --locked --workspace --lib --bins
-cargo test --locked -p gr-batcher
+```text
+gRPC -> validation -> optional result cache -> direct -> Client -> Engine Core
+                               |                  or
+                               +-> shared GrBatcher -> one of N Clients -> Engine Core
 ```
 
-The CLI help checks require no running Engine Core. To lower disk and linker
-memory usage, set `CARGO_PROFILE_DEV_DEBUG=0` for both builds and tests.
+## Build and test
 
-## Dependency boundary
-
-The [workspace manifest](Cargo.toml) pins unmodified vLLM crates to
-[v0.34.0](https://github.com/vllm-project/vllm/tree/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/rust).
-The local cmd package is the binary entry point. Root Cargo patches replace
-server and engine-core-client for both direct and transitive Git dependencies.
-In particular, the upstream llm crate must use the same client as the local
-server. An unused patch warning or duplicate client means the graph is wrong.
+Run from this directory with rustup, a C/C++ compiler, pkg-config, OpenSSL
+development headers and protoc. The client compatibility tests use uv.
+The CPU smoke test uses the vLLM-GR gRPC Python environment with grpcio,
+pyzmq and msgspec. It launches the release binary and checks all four
+combinations of batching and caching with independent ZMQ peers.
 
 ```bash
-cargo metadata --locked --format-version 1 > /dev/null
-cargo tree --locked -p vllm-cmd --prefix none | grep '^vllm-' | sort -u
-cargo tree --locked --workspace -i vllm-engine-core-client
+cargo build --release --locked
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace -- --test-threads=1
+PYTHONPATH="..:$PYTHONPATH" python tests/grpc_smoke.py
 ```
 
-Check that only cmd, server and engine-core-client resolve under `patches/`.
-All other upstream vLLM packages must show the same Git revision. Repeated
-tree lines marked with an asterisk refer to the same package.
+## Run
 
-## Refresh the upstream baseline
+Start a headless DP=1 Engine Core per replica. Use a separate GPU and
+handshake port for each instance. For the [example](examples/gr.yaml),
+set MODEL to a local model directory containing config.json with vocab_size.
+Run this command from a vLLM-GR environment.
 
-1. Check out the intended vLLM revision separately. Check it against the
-   [Python runtime pin](../vllm_gr/platforms/compat.py).
-2. Diff upstream `rust/src/{cmd,server,engine-core-client}` between the old
-   and new revisions. Apply those changes to the matching `patches/`
-   directories, preserving local changes. Keep the [license](patches/LICENSE)
-   and the original source headers. Track the Python compatibility fixture in
-   [the attribution policy](../tools/pre_commit/spdx_policy.json).
-3. Compare upstream workspace dependencies, profiles, lint settings and the
-   root Rust toolchain. Update all vLLM Git revisions together. Keep the local
-   workspace members and both patches. Resolve from the new upstream lockfile,
-   review the resulting lockfile diff and commit it.
-4. Repeat the build, dependency and test checks above. Keep the upstream
-   refresh separate from GR behavior changes.
+```bash
+export CONFIG="$PWD/examples/gr.yaml"
+python -m vllm_gr.entrypoints.cli.main serve "$MODEL" --gr --config "$CONFIG" \
+  --headless --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 28170 \
+  --data-parallel-size 1 --max-model-len 4100 --max-num-seqs 4 \
+  --max-num-batched-tokens 16388 --max-logprobs 1024 --async-scheduling \
+  --no-enable-chunked-prefill --no-enable-prefix-caching
+```
+
+In another terminal, use the same MODEL and choose one frontend invocation.
+The Rust process owns the handshake sockets. It waits for every replica
+before accepting requests. Manage the Python processes separately.
+
+```bash
+# Direct mode. One RPC maps to one engine submission.
+target/release/vllm-gr-rs serve "$MODEL" --config examples/gr.yaml \
+  --grpc-port 50051 --engine-addresses tcp://127.0.0.1:28170
+
+# One shared batcher. Start the second core on 28171 as well.
+target/release/vllm-gr-rs serve "$MODEL" --config examples/gr.yaml \
+  --grpc-port 50051 --engine-addresses tcp://127.0.0.1:28170,tcp://127.0.0.1:28171 \
+  --enable-batcher --batcher-config examples/batcher.yaml
+```
+
+Use an explicit GR profile with lists for beam_width, candidate_width and
+beam_batch_sizes. Include size 1 for single-item RPCs. The frontend reads
+those values, max_decode_steps and result_width directly from the gr section.
+Resolve any Python configuration imports or overrides before sharing the file.
+All replicas must have identical models, vocabularies, tries and Beam settings.
+HealthCheck combines all connected client health signals. The listener defaults
+to 127.0.0.1. Use a trusted network for any other bind address as gRPC is plaintext.
+
+## Optional result cache
+
+Append `--enable-result-cache --result-cache-config examples/result-cache.yaml`
+to either invocation. Replace the example version labels with deployment
+identifiers. Use "none" for a model without a trie. Both components default
+to disabled. The [cache](src/gr-result-cache/src/lib.rs) stores successful
+responses in a bounded process-local LRU. Capacity counts RPCs. A multi-item
+RPC matches as one ordered unit. A match requires identical token values,
+trie IDs and penalty bits within the same model, trie and fixed Beam profile.
+The frontend rebuilds external IDs for every response. Cache-disabled requests
+avoid key construction and result cloning.
+
+A singleton may have run in a dynamic batch. Its cache hit replays that
+exact result. GPU execution with another batch size can change scores and
+beam ordering. Use the same execution shape for byte-for-byte comparisons,
+and leave caching off if every request needs fresh inference.
+
+The deployment controller owns replica version verification. The current
+Engine Core protocol does not report model or trie versions. For rolling updates:
+
+1. Before changing replicas, temporarily remove the cache config file and
+   send `kill -HUP "$FRONTEND_PID"`. Wait for `GR result cache disabled`.
+   Requests bypass the cache while the versions are mixed.
+2. Confirm every backend has loaded the target model and trie. Atomically
+   publish the new config and send SIGHUP again.
+3. Wait for `GR result cache rotated` with both expected labels before
+   marking the rollout complete. Enable info logging for this acknowledgement.
+
+Rotation waits for active requests to hand off their responses, including
+terminal streams, and replaces the entire LRU. This prevents old writes from
+surviving rotation even on rollback. An unreadable or invalid reload disables
+the cache. Without notification the frontend cannot detect an update.
+Restart the frontend for changes to Beam settings or vocabulary.
 
 ## Shared request batching
 
@@ -106,81 +147,7 @@ Unconfirmed replicas stay out of rotation for the rest of the run. The driver
 never retries a batch. If no replica remains, it closes admission and fails
 pending requests with `NoEngines`.
 
-## GR Beam client smoke test
-
-`EngineCoreClient::submit_gr_batch` sends one fixed-length Beam batch to one
-independent GR core. The caller supplies token IDs validated against the model
-vocabulary and resolved beam widths. Use `handle.wait().await` for ordered
-binary results or `client.abort(&[handle.batch_id().to_owned()]).await` to
-cancel the whole batch. A new submission gets a fresh internal ID.
-
-The [example](patches/engine-core-client/examples/external_engine_gr.rs)
-expects a CUDA GR model with a 4100-token context, two or four little-endian
-int64 prompt files (up to 4097 tokens each), and the following smoke config.
-
-```yaml
-attention-config:
-  backend: CUSTOM
-gr:
-  constraint_mode: none
-  beam_width: [256, 512, 1024]
-  candidate_width: [256, 128, 64]
-  max_decode_steps: 3
-  result_width: 1000
-  worker_decision: true
-  beam_batch_sizes: [2, 4]
-  beam_graph_enabled: true
-  prefill_graph_enabled: false
-  prefix_policy: "off"
-```
-
-Build the example first. Launch the headless core and run the Rust executable
-in another terminal using the same handshake port.
-
-```bash
-cargo build --locked -p vllm-engine-core-client --example external_engine_gr
-python -m vllm_gr.entrypoints.cli.main serve "$MODEL" --gr --config "$CONFIG" \
-  --headless --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 27945 \
-  --max-model-len 4100 --max-num-seqs 4 --max-num-batched-tokens 16388 \
-  --max-logprobs 1024 --async-scheduling --no-enable-chunked-prefill \
-  --no-enable-prefix-caching
-```
-
-```bash
-target/debug/examples/external_engine_gr --handshake-address tcp://127.0.0.1:27945 \
-  --output-dir results prompt0.i64 prompt1.i64
-```
-
-The example checks cancellation and resubmission of the first pair, then
-writes one int32 token file and one float32 score file per input. Stop the
-headless core separately after the client exits.
-
-## GR gRPC smoke test
-
-Build with `protoc` available. Start the headless core as above with
-`gr.beam_batch_sizes: [1, 2, 4]` and matching Beam widths, candidate widths
-and result width. This example assumes a vocabulary of 24576.
-
-```bash
-cargo build --locked -p vllm-cmd --features gr-batcher
-VLLM_LOGGING_LEVEL=INFO target/debug/vllm-rs serve "$MODEL" --enable-gr-batcher \
-  --gr-handshake-addresses tcp://127.0.0.1:27945 --host 127.0.0.1 --grpc-port 27965 \
-  --gr-vocab-size 24576 --gr-beam-widths 256,512,1024 --gr-candidate-widths 256,128,64 \
-  --gr-result-width 1000 --gr-batch-sizes 1,2,4 --gr-batch-size 4 --gr-flush-ms 10 \
-  --gr-ready-ttl-ms 110
-```
-
-The switch selects a loopback-only GR gRPC listener. The model argument is
-a log label. Each external core loads its own model. The Rust process skips
-managed engine startup, HTTP, Chat, Text and Llm. Without the switch,
-`serve` retains its upstream behavior, including when `--grpc-port` is set.
-The Python-supervised `frontend` command is unchanged.
-
-`--gr-batch-sizes` lists legal engine sizes (default 1,2,4). The sample
-trigger (`--gr-batch-size`, default 4) and the wait limit (`--gr-flush-ms`,
-default 10) apply to compatible pending requests. Ready batches expire
-after `--gr-ready-ttl-ms` (default 110). Admission capacity is controlled by
-`--gr-capacity` (default 100).
+## gRPC contract
 
 Use `vllm.grpc.engine.VllmEngine/GenerateBatch` with
 `binary_beam_output=true`. The request wraps the existing tokenized
@@ -201,7 +168,7 @@ assert len(beams.cumulative_logprobs_f32_le) == 1000 * 4
 
 For this profile, set temperature 0, ignore_eos true, max_tokens 3,
 beam_width 1024 and result_width 1000. Use distinct request IDs and the
-same length penalty. Send four concurrent single-item RPCs. Expect one
+same length penalty. With batching enabled and RUST_LOG=debug, send four concurrent single-item RPCs. Expect one
 `GR batch submitted` log with `samples=4` and one binary response per RPC.
 Repeat with two concurrent calls and one call to exercise timed flushes.
 
@@ -210,24 +177,25 @@ Beam parameters. It stays together as one engine submission. Results follow
 input order and preserve external IDs. Compare the two little-endian columns
 against Python `GenerateBatch` with the same inputs and batch size.
 
-For multiple independent replicas, repeat the handshake flag in the command
-above. Start a separate headless core with DP size 1 on each matching port:
-
-```bash
---gr-handshake-addresses tcp://127.0.0.1:27945 \
---gr-handshake-addresses tcp://127.0.0.1:27946 \
---gr-handshake-addresses tcp://127.0.0.1:27947 \
---gr-handshake-addresses tcp://127.0.0.1:27948
-```
-
-All replicas must serve the same model, vocabulary and Beam profile. One
-batcher uses the smallest advertised context and token budgets. Each batch
-goes to one idle client, with at most one in-flight batch per client. The
-loopback listener starts after all replicas connect. HealthCheck reports
-healthy only when all client health signals are true. The submission log
-identifies each replica by its zero-based position in the argument list.
-
 `Generate` retains its terminal stream for existing clients. `HealthCheck`
 is available. Nonbinary `GenerateBatch`, explicit `Abort` and other RPCs
 return `UNIMPLEMENTED`. Dropping an RPC releases its logical tickets.
 Already dispatched work can finish on the GPU.
+
+## Maintenance
+
+- [gr-server](src/gr-server/src) owns the CLI, gRPC conversion, routing,
+  replica lifecycle and cache notifications.
+- [gr-batcher](src/gr-batcher) depends on a GrEngine adapter and owns policy
+  configuration. [batcher.yaml](examples/batcher.yaml) shows the defaults.
+- [gr-result-cache](src/gr-result-cache) owns generation leases and eviction.
+- [engine-core-client](vendor/engine-core-client) is a local source fork of
+  [vLLM v0.34.0](https://github.com/vllm-project/vllm/tree/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/rust).
+  Its registry module includes the client metrics from that revision.
+  Preserve the [license](vendor/LICENSE) and GR wire extensions when
+  bringing over upstream changes. Run the Python compatibility tests and
+  [external engine example](vendor/engine-core-client/examples/external_engine_gr.rs)
+  when upgrading the transport.
+
+The workspace imports no upstream vLLM Rust packages and has no Cargo patch
+table. Cargo.lock also pins the separate ZeroMQ dependency.

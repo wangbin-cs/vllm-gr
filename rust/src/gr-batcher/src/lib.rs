@@ -8,7 +8,9 @@ mod ready;
 mod scheduler;
 pub use ready::{BatchExpiry, CleanupPolicy, ReadyBatch};
 pub use scheduler::{BatchScheduler, Dispatch, Lifo};
+mod config;
 mod trigger;
+pub use config::BatcherConfig;
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -68,6 +70,45 @@ pub struct Request<K> {
     pub tokens: Vec<i64>,
     pub trie_id: u32,
     pub cost: Option<u64>,
+}
+
+impl Limits {
+    fn validate_request<K>(&self, request: &Request<K>) -> Result<(), Error> {
+        let n = request.tokens.len();
+        if n > self.max_prompt_tokens
+            || n > self.max_batch_tokens.saturating_sub(self.batch_sizes[0].saturating_sub(1))
+        {
+            return Err(Error::Oversized);
+        }
+        if request.caller_id.is_empty()
+            || n == 0
+            || request.tokens.iter().any(|&t| t < 0 || t >= i64::from(self.vocab_size))
+        {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    /// Validate a fixed batch before direct submission or cache lookup.
+    pub fn validate_batch<K: Eq>(&self, requests: &[Request<K>]) -> Result<(), Error> {
+        if self.batch_sizes.is_empty()
+            || requests.is_empty()
+            || !self.batch_sizes.contains(&requests.len())
+        {
+            return Err(Error::NoLegalBatch);
+        }
+        let mut budget = self.max_batch_tokens;
+        for (i, request) in requests.iter().enumerate() {
+            self.validate_request(request)?;
+            if request.key != requests[0].key
+                || requests[..i].iter().any(|r| r.caller_id == request.caller_id)
+            {
+                return Err(Error::InvalidRequest);
+            }
+            budget = budget.checked_sub(request.tokens.len()).ok_or(Error::Oversized)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -181,6 +222,9 @@ impl<K, R> Clone for GrBatcher<K, R> {
 pub struct BatchReceiver<K: Clone + Eq + Hash, R>(Arc<Inner<K, R>>);
 
 impl<K: Clone + Eq + Hash, R> GrBatcher<K, R> {
+    pub fn limits(&self) -> &Limits {
+        &self.0.limits
+    }
     pub fn new(
         limits: Limits,
         trigger: impl Trigger + 'static,
@@ -207,25 +251,10 @@ impl<K: Clone + Eq + Hash, R> GrBatcher<K, R> {
         Ok((Self(inner.clone()), BatchReceiver(inner)))
     }
 
-    fn validate_request(&self, request: &Request<K>) -> Result<(), Error> {
-        let limits = &self.0.limits;
-        let n = request.tokens.len();
-        if n > limits.max_prompt_tokens || n > limits.max_batch_tokens - (limits.batch_sizes[0] - 1)
-        {
-            return Err(Error::Oversized);
-        }
-        if request.caller_id.is_empty()
-            || n == 0
-            || request.tokens.iter().any(|&t| t < 0 || t >= i64::from(limits.vocab_size))
-        {
-            return Err(Error::InvalidRequest);
-        }
-        self.0.trigger.validate_cost(request.cost)
-    }
-
     /// Admission is synchronous. Dropping the returned ticket cancels just this caller.
     pub fn generate(&self, request: Request<K>) -> Result<Ticket<K, R>, Error> {
-        self.validate_request(&request)?;
+        self.0.limits.validate_request(&request)?;
+        self.0.trigger.validate_cost(request.cost)?;
         let mut state = self.0.state.lock();
         self.check_admission(&state, std::slice::from_ref(&request))?;
         let ticket = self.enqueue(&mut state, request, None);
@@ -243,19 +272,9 @@ impl<K: Clone + Eq + Hash, R> GrBatcher<K, R> {
         if requests.len() == 1 {
             return self.generate(requests.pop().unwrap()).map(|ticket| vec![ticket]);
         }
-        let limits = &self.0.limits;
-        if !limits.batch_sizes.contains(&requests.len()) {
-            return Err(Error::NoLegalBatch);
-        }
-        let mut budget = limits.max_batch_tokens;
-        for (i, request) in requests.iter().enumerate() {
-            self.validate_request(request)?;
-            if request.key != requests[0].key
-                || requests[..i].iter().any(|r| r.caller_id == request.caller_id)
-            {
-                return Err(Error::InvalidRequest);
-            }
-            budget = budget.checked_sub(request.tokens.len()).ok_or(Error::Oversized)?;
+        self.0.limits.validate_batch(&requests)?;
+        for request in &requests {
+            self.0.trigger.validate_cost(request.cost)?;
         }
         let mut state = self.0.state.lock();
         self.check_admission(&state, &requests)?;

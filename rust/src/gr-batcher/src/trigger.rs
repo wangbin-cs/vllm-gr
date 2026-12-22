@@ -18,7 +18,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         if self.batch_sizes.is_empty()
             || self.batch_sizes.iter().any(|n| !(1..=8).contains(n))
             || self.batch_sizes.windows(2).any(|w| w[0] >= w[1])
