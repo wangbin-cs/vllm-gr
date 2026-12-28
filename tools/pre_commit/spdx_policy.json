@@ -2,7 +2,7 @@
   "license": "Apache-2.0",
   "copyright": "Copyright contributors to the vLLM-GR project",
   "verbatim_copies": {
-    "rust/patches/engine-core-client/src/tests/python_compat.py": {
+    "rust/vendor/engine-core-client/src/tests/python_compat.py": {
       "license": "Apache-2.0",
       "copyrights": [
         "Copyright contributors to the vLLM project"
