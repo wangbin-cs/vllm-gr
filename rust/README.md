@@ -25,6 +25,62 @@ cargo test --locked --workspace -- --test-threads=1
 PYTHONPATH="..:$PYTHONPATH" python tests/grpc_smoke.py
 ```
 
+### Python and Rust gRPC parity
+
+Run the [CPU parity suite](../tests/entrypoints/grpc/test_rust_grpc_parity_cpu.py)
+from the repository root in the matching vLLM 0.34.0 environment with the
+`dev` and `grpc` extras. Build the binary from the same checkout first.
+
+```bash
+(cd rust && cargo build --locked --release -p gr-server)
+export VLLM_GR_RUST_FRONTEND_BIN="$PWD/rust/target/release/vllm-gr-rs"
+python -m pytest -q --strict-test-levels -rsx -m 'l3 and cpu_test' \
+    tests/entrypoints/grpc/test_rust_grpc_parity_cpu.py
+```
+
+Without the override, pytest looks for the default release binary and skips
+these cases if it is absent. An explicitly supplied path must be executable.
+The suite starts both gRPC servers on loopback in direct mode with caching
+disabled. Each accepted call must produce exactly one submission per server.
+The Python fixture records the submitted request. A ZMQ peer decodes Rust
+submissions with the production Python GR decoder and returns vLLM-encoded
+terminal outputs. Both adapters use the same deterministic results and
+simulate a two-trie table. No weights, table files or accelerators are needed.
+
+The suite compares effective Beam options, caller IDs, trie IDs, token arrays,
+native sampling fields and complete protobuf replies. Internal session IDs and
+arrival times vary by process. Keep batching and cache routing checks in the
+separate smoke test above.
+
+#### Known differences from Python
+
+| Category | Input or terminal result | Python contract | Current Rust behavior |
+| --- | --- | --- | --- |
+| Result decoding | Ordinary sequences in a valid GR result | `Generate` streams complete candidates. Binary `GenerateBatch` can return `beams` per member. | `INTERNAL` while decoding a non-columnar member |
+| Engine status | `admission_rejected` | `INVALID_ARGUMENT` | `INTERNAL` |
+| Engine status | `prefill_budget_exceeded` | `INVALID_ARGUMENT` | `INTERNAL` |
+| Engine status | `engine_paused` with a retryable native error | `UNAVAILABLE` | `INTERNAL` |
+| Generate validation | `Generate` without `beam_search` | `UNIMPLEMENTED` | `INVALID_ARGUMENT` |
+
+The result fixtures exercise both methods at configured `result_width=8`.
+At width 64 they supply actual counts of 63 and 64 and mixed batches of
+64 + 1 and 64 + 63. The 64-only case must pass. The fixtures supply both
+[legal wire representations](../docs/serving/grpc.md#binary-beam-results)
+directly, without running a worker. A client that **disables** binary output
+tests a separate, documented Rust capability limit and expects `UNIMPLEMENTED`.
+
+A missing `beam_search` on one batch member must yield `INVALID_ARGUMENT`
+on both servers with zero submissions. After an injected terminal failure,
+both servers must accept the same batch and caller IDs on the same channels
+and produce a second submission and a complete matching response. The suite
+checks recovery before reporting an expected status difference. It injects
+the Prefill rejection at the terminal boundary without exercising scheduling.
+
+Run with `-m xfail --runxfail` in place of the marker filter above to expose
+the differences. Each strict mark accepts only its own exception type.
+Timeouts, partial streams, failed recovery and unexpected passes fail the
+suite. Remove the affected mark and its exception guard when a fix lands.
+
 ## Run
 
 Start a headless DP=1 Engine Core per replica. Use a separate GPU and
